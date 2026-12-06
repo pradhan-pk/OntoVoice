@@ -1,0 +1,12 @@
+google-adk>=1.14.0
+google-genai>=1.40.0
+google-cloud-modelarmor>=0.3.0
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+websockets>=13.0
+pydantic>=2.9.0
+pyyaml>=6.0.2
+networkx>=3.4
+rank-bm25>=0.2.2
+numpy>=1.26.4
+python-dotenv>=1.0.1
