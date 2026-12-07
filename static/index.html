@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OntoVoice — Real-Time Enterprise Ontology Voice Agent</title>
+    <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+    <style>
+        :root {
+            --bg: #0b1120;
+            --panel: #111827;
+            --border: #1f2937;
+            --text: #f3f4f6;
+            --muted: #9ca3af;
+            --blue: #3b82f6;
+            --green: #10b981;
+            --amber: #f59e0b;
+            --red: #ef4444;
+        }
+
+        * {
+            box-sizing: border-box;
+            font-family: system-ui, -apple-system, sans-serif;
+        }
+
+        body {
+            margin: 0;
+            background: var(--bg);
+            color: var(--text);
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 10px 18px;
+            background: #0f172a;
+            border-bottom: 1px solid var(--border);
+            gap: 12px;
+        }
+
+        .brand {
+            font-weight: 700;
+            font-size: 16px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .metrics {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+
+        .pill {
+            background: #1e293b;
+            border: 1px solid #334155;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 12px;
+            color: #e2e8f0;
+        }
+
+        .pill strong {
+            color: var(--green);
+        }
+
+        .pill.warn strong {
+            color: var(--amber);
+        }
+
+        .pill.danger strong {
+            color: var(--red);
+        }
+
+        .grid {
+            flex: 1;
+            display: grid;
+            grid-template-columns: 330px 1fr 340px;
+            gap: 10px;
+            padding: 10px;
+            min-height: 0;
+        }
+
+        .panel {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
+            overflow: hidden;
+        }
+
+        .panel-hdr {
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--border);
+            font-size: 13px;
+            font-weight: 600;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background: #0f172a;
+        }
+
+        .panel-body {
+            flex: 1;
+            overflow-y: auto;
+            padding: 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .controls {
+            padding: 10px;
+            border-top: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .btn-row {
+            display: flex;
+            gap: 6px;
+        }
+
+        button {
+            border: none;
+            border-radius: 8px;
+            padding: 8px 12px;
+            font-weight: 600;
+            cursor: pointer;
+            font-size: 12px;
+            color: white;
+            background: var(--blue);
+        }
+
+        button.secondary {
+            background: #334155;
+        }
+
+        button.danger {
+            background: var(--red);
+        }
+
+        button.success {
+            background: var(--green);
+        }
+
+        button.active {
+            outline: 2px solid var(--amber);
+            background: #b45309;
+        }
+
+        input[type="text"] {
+            flex: 1;
+            background: #0b1120;
+            border: 1px solid #334155;
+            border-radius: 8px;
+            color: white;
+            padding: 8px;
+            font-size: 12px;
+        }
+
+        .msg {
+            padding: 8px 10px;
+            border-radius: 8px;
+            font-size: 13px;
+            line-height: 1.4;
+        }
+
+        .msg.user {
+            background: #1e3a8a;
+            align-self: flex-end;
+            max-width: 92%;
+        }
+
+        .msg.agent {
+            background: #1f2937;
+            align-self: flex-start;
+            max-width: 92%;
+            border-left: 3px solid var(--green);
+        }
+
+        .msg.sys {
+            background: #1e293b;
+            font-size: 11px;
+            color: var(--amber);
+            font-family: monospace;
+        }
+
+        #graph-container {
+            flex: 1;
+            width: 100%;
+            height: 100%;
+            background: radial-gradient(circle at center, #111827 0%, #090d16 100%);
+        }
+
+        .card {
+            background: #1e293b;
+            border: 1px solid #334155;
+            border-radius: 8px;
+            padding: 10px;
+            font-size: 12px;
+        }
+
+        .card.gate {
+            border-color: var(--amber);
+            background: #271f0f;
+        }
+
+        .card.blocked {
+            border-color: var(--red);
+            background: #2c1015;
+        }
+
+        .card.ok {
+            border-color: var(--green);
+            background: #0c261d;
+        }
+
+        .kv {
+            font-family: monospace;
+            font-size: 11px;
+            color: #cbd5e1;
+            margin-top: 4px;
+            white-space: pre-wrap;
+        }
+
+        .legend {
+            display: flex;
+            gap: 8px;
+            font-size: 11px;
+            color: var(--muted);
+            flex-wrap: wrap;
+        }
+
+        .dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            display: inline-block;
+            margin-right: 4px;
+        }
+    </style>
+</head>
+
+<body>
+    <header>
+        <div class="brand">OntoVoice <span style="color:#60a5fa;font-weight:400;">IB Sales Copilot</span></div>
+        <div class="metrics">
+            <div class="pill">Model: <strong id="m-model">loading</strong></div>
+            <div class="pill">TTFB: <strong id="m-ttfb">-- ms</strong></div>
+            <div class="pill">Barge-In Flush: <strong id="m-barge">-- ms</strong></div>
+            <div class="pill">Tool RTT: <strong id="m-tool">-- ms</strong></div>
+            <div class="pill" id="m-armor-pill">Model Armor: <strong id="m-armor">READY</strong></div>
+            <button class="secondary" id="btn-reset">Reset Graph</button>
+        </div>
+    </header>
+
+    <main class="grid">
+        <!-- Pane 1: Full-Duplex Voice & Transcript -->
+        <section class="panel">
+            <div class="panel-hdr">
+                <span>Live Voice & Hinglish Transcript</span>
+                <span id="voice-status" style="color:#9ca3af;">Disconnected</span>
+            </div>
+            <div class="panel-body" id="transcript-log"></div>
+            <div class="controls">
+                <div class="btn-row">
+                    <button id="btn-mic" style="flex:1;">Start Live Voice</button>
+                    <button id="btn-noise" class="secondary">Trading Floor Noise: OFF</button>
+                </div>
+                <div class="btn-row">
+                    <input id="txt-input" type="text" placeholder="Type Hinglish / English or test DLP..." />
+                    <button id="btn-send" class="secondary">Send</button>
+                </div>
+                <button id="btn-dlp-probe" class="secondary" style="font-size:11px;">Test Live Model Armor DLP
+                    Block</button>
+            </div>
+        </section>
+
+        <!-- Pane 2: Living Enterprise Ontology Graph -->
+        <section class="panel">
+            <div class="panel-hdr">
+                <span>Living Enterprise Ontology (YAML/Pydantic + NetworkX + SQLite)</span>
+                <div class="legend">
+                    <span><i class="dot" style="background:#2563eb"></i>Client</span>
+                    <span><i class="dot" style="background:#0891b2"></i>Exposure</span>
+                    <span><i class="dot" style="background:#d97706"></i>Ticket</span>
+                    <span><i class="dot" style="background:#059669"></i>Research</span>
+                    <span><i class="dot" style="background:#e11d48"></i>Insight</span>
+                </div>
+            </div>
+            <div id="graph-container"></div>
+        </section>
+
+        <!-- Pane 3: Spoken Read-Back Gate, Citations & Kafka Event Stream -->
+        <section class="panel">
+            <div class="panel-hdr"><span>Governed Action Gate & Kafka Write-Back</span></div>
+            <div class="panel-body">
+                <div id="gate-container">
+                    <div class="card">No pending write actions. Ask OntoVoice to raise a structuring ticket or capture a
+                        post-meeting insight.</div>
+                </div>
+                <div style="font-size:12px;font-weight:600;color:#93c5fd;margin-top:6px;">Grounded Citations</div>
+                <div id="citations-container">
+                    <div class="card" style="color:#9ca3af;">Citations appear here during hybrid search.</div>
+                </div>
+                <div style="font-size:12px;font-weight:600;color:#93c5fd;margin-top:6px;">Kafka Event Bus Stream (Live
+                    Write-Backs)</div>
+                <div id="events-container"></div>
+            </div>
+        </section>
+    </main>
+
+    <script src="/static/app.js"></script>
+</body>
+
+</html>

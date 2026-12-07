@@ -1,0 +1,31 @@
+domain: investment_banking_sales
+version: "1.0"
+description: "Operational Enterprise Ontology for Institutional Markets & FX Sales"
+
+entity_types:
+  Client:
+    color: "#2563eb"
+    required_fields: [name, sector, tier, rm_owner]
+  Mandate:
+    color: "#7c3aed"
+    required_fields: [code, title, status, value_usd_m]
+  FXExposure:
+    color: "#0891b2"
+    required_fields: [currency_pair, tenor, amount_usd_m, hedge_ratio_pct]
+  DealTicket:
+    color: "#d97706"
+    required_fields: [ticket_code, currency_pair, tenor, notional_usd_m, priority, status]
+  ResearchReport:
+    color: "#059669"
+    required_fields: [filename, title, published_date, key_call]
+  TribalInsight:
+    color: "#e11d48"
+    required_fields: [summary, captured_by, confidence, created_at]
+
+edge_types:
+  HAS_MANDATE: { from: Client, to: Mandate }
+  HAS_EXPOSURE: { from: Client, to: FXExposure }
+  LINKED_TICKET: { from: Client, to: DealTicket }
+  CITED_IN: { from: FXExposure, to: ResearchReport }
+  CAPTURED_INSIGHT: { from: Client, to: TribalInsight }
+  REFERENCES_REPORT: { from: Mandate, to: ResearchReport }
