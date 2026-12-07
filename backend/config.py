@@ -7,11 +7,11 @@ load_dotenv(BASE_DIR / ".env")
 
 os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "FALSE"))
 
-# Ensure both GOOGLE_API_KEY (used by ADK) and GEMINI_API_KEY (used by google-genai) are populated
+# Keep only GOOGLE_API_KEY in env to avoid duplicate-key warnings from google-genai
 API_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or ""
-if API_KEY:
+if API_KEY and os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "FALSE").upper() != "TRUE":
     os.environ["GOOGLE_API_KEY"] = API_KEY
-    os.environ["GEMINI_API_KEY"] = API_KEY
+    os.environ.pop("GEMINI_API_KEY", None)
 
 LIVE_MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live")
 VOICE_NAME = os.getenv("VOICE_NAME", "Aoede")

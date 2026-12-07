@@ -1,7 +1,0 @@
-{
-  "venvPath": "/opt/anaconda3/envs",
-  "venv": "genai",
-  "extraPaths": [
-    "."
-  ]
-}

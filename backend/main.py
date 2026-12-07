@@ -1,8 +1,12 @@
+import array
 import asyncio
+import contextlib
+import importlib.metadata
 import json
+import logging
+import sys
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Dict
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -24,10 +28,27 @@ from backend.tools import (
     ontology_engine,
 )
 
+# Dedicated unbuffered logger that always shows in Uvicorn's console
+logger = logging.getLogger("ontovoice")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    _handler = logging.StreamHandler(sys.stdout)
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))
+    logger.addHandler(_handler)
+logger.propagate = False
+
 app = FastAPI(title="OntoVoice Prototype")
 
 STATIC_DIR = BASE_DIR / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.on_event("startup")
+async def _log_startup_info() -> None:
+    adk_v = importlib.metadata.version("google-adk")
+    genai_v = importlib.metadata.version("google-genai")
+    logger.info("OntoVoice booted from %s", __file__)
+    logger.info("Model=%s | google-adk=%s | google-genai=%s", LIVE_MODEL, adk_v, genai_v)
 
 
 @app.get("/")
@@ -58,10 +79,17 @@ async def reset_demo() -> Dict[str, Any]:
 
 @app.post("/api/test-armor")
 async def test_armor(payload: Dict[str, str]) -> Dict[str, Any]:
-    """Quick endpoint to live-test GCP Model Armor DLP/Prompt-Injection screening."""
     verdict = await armor_guard.sanitize_text(payload.get("text", ""))
     await ui_hub.broadcast("model_armor_verdict", {"draft_id": "LIVE-PROBE", **verdict})
     return verdict
+
+
+def _pcm_peak(pcm_bytes: bytes) -> int:
+    if len(pcm_bytes) < 2:
+        return 0
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % 2)])
+    return max((abs(s) for s in samples), default=0)
 
 
 @app.websocket("/ws/live")
@@ -70,42 +98,49 @@ async def websocket_live(websocket: WebSocket) -> None:
     user_id = f"banker-{uuid.uuid4().hex[:6]}"
     session_id = f"sess-{uuid.uuid4().hex[:8]}"
 
-    session = await session_service.create_session(
-        app_name=APP_NAME, user_id=user_id, session_id=session_id
-    )
+    await session_service.create_session(app_name=APP_NAME, user_id=user_id, session_id=session_id)
     live_request_queue = LiveRequestQueue()
     run_config = build_live_run_config()
     hub_queue = ui_hub.subscribe()
 
-    # Track server-side turn latency
-    turn_state = {"last_user_activity_ts": None, "first_audio_sent": False}
+    logger.info("[WS OPEN] session=%s model=%s", session_id, LIVE_MODEL)
+    turn_state: Dict[str, Any] = {
+        "last_user_activity_ts": None,
+        "first_audio_sent": False,
+        "mic_chunks": 0,
+        "audio_out_chunks": 0,
+    }
 
     async def send_json(msg: Dict[str, Any]) -> None:
         await websocket.send_text(json.dumps(msg))
 
-    await send_json(
-        {
-            "type": "session_ready",
-            "payload": {"session_id": session_id, "model": LIVE_MODEL},
-        }
-    )
+    await send_json({"type": "session_ready", "payload": {"session_id": session_id, "model": LIVE_MODEL}})
 
     async def upstream_loop() -> None:
-        """Receives binary 16kHz PCM audio or JSON control commands from browser."""
         try:
             while True:
                 msg = await websocket.receive()
                 if msg.get("type") == "websocket.disconnect":
+                    logger.info("[WS DISCONNECT] session=%s", session_id)
                     break
 
                 if msg.get("bytes"):
-                    turn_state["last_user_activity_ts"] = time.perf_counter()
+                    raw = msg["bytes"]
+                    turn_state["mic_chunks"] += 1
+                    if turn_state["mic_chunks"] == 1 or turn_state["mic_chunks"] % 25 == 0:
+                        logger.info(
+                            "[MIC IN] chunks=%d bytes=%d peak=%d",
+                            turn_state["mic_chunks"],
+                            len(raw),
+                            _pcm_peak(raw),
+                        )
                     live_request_queue.send_realtime(
-                        types.Blob(data=msg["bytes"], mime_type="audio/pcm;rate=16000")
+                        types.Blob(data=raw, mime_type="audio/pcm;rate=16000")
                     )
                 elif msg.get("text"):
                     data = json.loads(msg["text"])
                     kind = data.get("type")
+                    logger.info("[WS TEXT IN] type=%s data=%s", kind, str(data)[:160])
                     if kind == "text_input" and data.get("text"):
                         turn_state["last_user_activity_ts"] = time.perf_counter()
                         turn_state["first_audio_sent"] = False
@@ -119,71 +154,93 @@ async def websocket_live(websocket: WebSocket) -> None:
                         res = await cancel_pending_action(data["draft_id"])
                         await send_json({"type": "system_notice", "payload": res})
         except WebSocketDisconnect:
-            pass
+            logger.info("[WS DISCONNECT EXC] session=%s", session_id)
 
     async def downstream_loop() -> None:
-        """Streams Gemini Live 24kHz PCM audio, transcripts, interruptions, and tool events to browser."""
-        async for event in runner.run_live(
-            session=session,
-            live_request_queue=live_request_queue,
-            run_config=run_config,
-        ):
-            # 1. Instant barge-in interruption signal
-            if getattr(event, "interrupted", False):
-                turn_state["first_audio_sent"] = False
-                await send_json({"type": "interrupted", "payload": {"ts": time.time()}})
+        logger.info("[ADK] Starting runner.run_live() for session=%s", session_id)
+        async with contextlib.aclosing(
+            runner.run_live(
+                user_id=user_id,
+                session_id=session_id,
+                live_request_queue=live_request_queue,
+                run_config=run_config,
+            )
+        ) as live_events:
+            async for event in live_events:
+                err_code = getattr(event, "error_code", None)
+                err_msg = getattr(event, "error_message", None)
+                if err_code or err_msg:
+                    logger.error("[GEMINI ERROR EVENT] code=%s msg=%s", err_code, err_msg)
+                    await send_json({"type": "error", "payload": {"message": f"{err_code}: {err_msg}"}})
+                    continue
 
-            # 2. Live Hinglish/English input & output transcriptions
-            in_tr = getattr(event, "input_transcription", None)
-            if in_tr and getattr(in_tr, "text", None):
-                turn_state["last_user_activity_ts"] = time.perf_counter()
-                turn_state["first_audio_sent"] = False
-                await send_json(
-                    {
-                        "type": "transcript",
-                        "payload": {
-                            "role": "user",
-                            "text": in_tr.text,
-                            "finished": bool(getattr(in_tr, "finished", False)),
-                        },
-                    }
-                )
+                if getattr(event, "interrupted", False):
+                    logger.info("[GEMINI] Barge-in interrupted")
+                    turn_state["first_audio_sent"] = False
+                    await send_json({"type": "interrupted", "payload": {"ts": time.time()}})
 
-            out_tr = getattr(event, "output_transcription", None)
-            if out_tr and getattr(out_tr, "text", None):
-                await send_json(
-                    {
-                        "type": "transcript",
-                        "payload": {
-                            "role": "agent",
-                            "text": out_tr.text,
-                            "finished": bool(getattr(out_tr, "finished", False)),
-                        },
-                    }
-                )
+                in_tr = getattr(event, "input_transcription", None)
+                if in_tr and getattr(in_tr, "text", None):
+                    logger.info("[USER TR] %s (finished=%s)", in_tr.text, getattr(in_tr, "finished", False))
+                    turn_state["last_user_activity_ts"] = time.perf_counter()
+                    turn_state["first_audio_sent"] = False
+                    await send_json(
+                        {
+                            "type": "transcript",
+                            "payload": {
+                                "role": "user",
+                                "text": in_tr.text,
+                                "finished": bool(getattr(in_tr, "finished", False)),
+                            },
+                        }
+                    )
 
-            # 3. Audio PCM bytes + tool call status
-            if event.content and event.content.parts:
-                for part in event.content.parts:
-                    inline = getattr(part, "inline_data", None)
-                    if inline and inline.data and (inline.mime_type or "").startswith("audio/pcm"):
-                        if not turn_state["first_audio_sent"] and turn_state["last_user_activity_ts"]:
-                            ttfb_ms = round((time.perf_counter() - turn_state["last_user_activity_ts"]) * 1000)
-                            turn_state["first_audio_sent"] = True
-                            await send_json({"type": "ttfb", "payload": {"ms": ttfb_ms}})
-                        await websocket.send_bytes(inline.data)
-                    elif getattr(part, "function_call", None):
-                        fc = part.function_call
-                        await send_json(
-                            {"type": "tool_call", "payload": {"name": fc.name, "args": dict(fc.args or {})}}
-                        )
+                out_tr = getattr(event, "output_transcription", None)
+                if out_tr and getattr(out_tr, "text", None):
+                    logger.info("[AGENT TR] %s", out_tr.text)
+                    await send_json(
+                        {
+                            "type": "transcript",
+                            "payload": {
+                                "role": "agent",
+                                "text": out_tr.text,
+                                "finished": bool(getattr(out_tr, "finished", False)),
+                            },
+                        }
+                    )
 
-            if getattr(event, "turn_complete", False):
-                turn_state["first_audio_sent"] = False
-                await send_json({"type": "turn_complete", "payload": {}})
+                for fc in event.get_function_calls():
+                    logger.info("[TOOL CALL] %s(%s)", fc.name, dict(fc.args or {}))
+                    await send_json({"type": "tool_call", "payload": {"name": fc.name, "args": dict(fc.args or {})}})
+
+                for fr in event.get_function_responses():
+                    logger.info("[TOOL RESP] %s -> %s", fr.name, str(fr.response)[:160])
+
+                if event.content and event.content.parts:
+                    for part in event.content.parts:
+                        inline = getattr(part, "inline_data", None)
+                        if inline and inline.data and (inline.mime_type or "").startswith("audio/pcm"):
+                            turn_state["audio_out_chunks"] += 1
+                            if not turn_state["first_audio_sent"]:
+                                ttfb_ms = (
+                                    round((time.perf_counter() - turn_state["last_user_activity_ts"]) * 1000)
+                                    if turn_state["last_user_activity_ts"]
+                                    else 0
+                                )
+                                turn_state["first_audio_sent"] = True
+                                logger.info("[AUDIO OUT] First chunk bytes=%d TTFB=%dms", len(inline.data), ttfb_ms)
+                                if ttfb_ms > 0:
+                                    await send_json({"type": "ttfb", "payload": {"ms": ttfb_ms}})
+                            elif turn_state["audio_out_chunks"] % 25 == 0:
+                                logger.info("[AUDIO OUT] chunks=%d", turn_state["audio_out_chunks"])
+                            await websocket.send_bytes(inline.data)
+
+                if getattr(event, "turn_complete", False):
+                    logger.info("[GEMINI] Turn complete (audio_out_chunks=%d)", turn_state["audio_out_chunks"])
+                    turn_state["first_audio_sent"] = False
+                    await send_json({"type": "turn_complete", "payload": {}})
 
     async def hub_forward_loop() -> None:
-        """Forwards Ontology Graph diffs, Model Armor verdicts, and Kafka events to this browser."""
         while True:
             msg = await hub_queue.get()
             await send_json(msg)
@@ -195,13 +252,19 @@ async def websocket_live(websocket: WebSocket) -> None:
     ]
     try:
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        live_request_queue.close()
         for task in pending:
             task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
         for task in done:
             if not task.cancelled() and task.exception():
-                await send_json({"type": "error", "payload": {"message": str(task.exception())}})
-    except Exception:
-        pass
+                err = task.exception()
+                logger.exception("[TASK CRASH] %s failed", task.get_name(), exc_info=err)
+                try:
+                    await send_json({"type": "error", "payload": {"message": str(err)}})
+                except Exception:
+                    pass
     finally:
         live_request_queue.close()
         ui_hub.unsubscribe(hub_queue)
+        logger.info("[WS CLOSED] session=%s", session_id)

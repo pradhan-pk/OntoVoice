@@ -6,30 +6,56 @@ let micStream = null;
 let noiseCtx = null;
 let noiseNode = null;
 let isVoiceActive = false;
+let rxAudioChunks = 0;
 
-// Vis.js live graph stores
-const nodesDS = new vis.DataSet([]);
-const edgesDS = new vis.DataSet([]);
+let nodesDS = null;
+let edgesDS = null;
 let network = null;
 
 const el = (id) => document.getElementById(id);
 
 function initGraph(graphData) {
+    if (typeof vis === "undefined") {
+        appendLog("sys", "❌ vis-network library failed to load from CDN. Check internet access.");
+        return;
+    }
+
+    if (!nodesDS) nodesDS = new vis.DataSet([]);
+    if (!edgesDS) edgesDS = new vis.DataSet([]);
+
     nodesDS.clear();
     edgesDS.clear();
-    graphData.nodes.forEach((n) => nodesDS.add(toVisNode(n)));
-    graphData.edges.forEach((e, i) => edgesDS.add(toVisEdge(e, `e-${i}`)));
+    (graphData.nodes || []).forEach((n) => nodesDS.update(toVisNode(n)));
+    (graphData.edges || []).forEach((e) => edgesDS.update(toVisEdge(e)));
 
     if (!network) {
         network = new vis.Network(
             el("graph-container"),
             { nodes: nodesDS, edges: edgesDS },
             {
-                nodes: { shape: "box", margin: 10, font: { color: "#ffffff", size: 13 }, borderWidth: 2, shadow: true },
-                edges: { arrows: "to", font: { color: "#94a3b8", size: 10, strokeWidth: 0 }, color: { color: "#475569" }, smooth: true },
-                physics: { barnesHut: { gravitationalConstant: -4500, springLength: 140 } },
+                nodes: {
+                    shape: "box",
+                    margin: 10,
+                    font: { color: "#ffffff", size: 13 },
+                    borderWidth: 2,
+                    shadow: true,
+                },
+                edges: {
+                    arrows: "to",
+                    font: { color: "#94a3b8", size: 10, strokeWidth: 0 },
+                    color: { color: "#475569" },
+                    smooth: true,
+                },
+                physics: {
+                    barnesHut: { gravitationalConstant: -4500, springLength: 140 },
+                },
             }
         );
+        network.once("stabilizationIterationsDone", () => {
+            network.fit({ animation: true });
+        });
+    } else {
+        network.fit({ animation: true });
     }
 }
 
@@ -50,9 +76,9 @@ function toVisNode(n, highlight = false) {
     };
 }
 
-function toVisEdge(e, id, highlight = false) {
+function toVisEdge(e, highlight = false) {
     return {
-        id: id || `${e.source}-${e.relation}-${e.target}`,
+        id: `${e.source}-${e.relation}-${e.target}`,
         from: e.source,
         to: e.target,
         label: e.relation,
@@ -108,18 +134,33 @@ function prependKafkaEvent(evt) {
 }
 
 async function startVoiceSession() {
+    rxAudioChunks = 0;
+    try {
+        // Create & resume AudioContexts directly inside the button click gesture
+        await setupAudioPipeline();
+    } catch (err) {
+        appendLog("sys", `❌ Mic/Audio error: ${err.message}`);
+        stopVoiceSession();
+        return;
+    }
+
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(`${proto}//${location.host}/ws/live`);
     ws.binaryType = "arraybuffer";
 
-    ws.onopen = async () => {
+    ws.onopen = () => {
         el("voice-status").textContent = "Listening (Full-Duplex)";
         el("voice-status").style.color = "#10b981";
-        await setupAudioPipeline();
+        appendLog("sys", "🎙 Connected — speak in Hinglish or English.");
     };
 
-    ws.onmessage = (event) => {
+    ws.onmessage = async (event) => {
         if (event.data instanceof ArrayBuffer) {
+            if (playCtx && playCtx.state === "suspended") await playCtx.resume();
+            rxAudioChunks += 1;
+            if (rxAudioChunks === 1) {
+                appendLog("sys", "🔊 Receiving live Gemini audio...");
+            }
             playerNode?.port.postMessage(event.data, [event.data]);
             return;
         }
@@ -127,30 +168,49 @@ async function startVoiceSession() {
         handleServerEvent(msg);
     };
 
-    ws.onclose = () => {
-        stopVoiceSession();
-    };
+    ws.onerror = () => appendLog("sys", "❌ WebSocket connection error.");
+    ws.onclose = () => stopVoiceSession();
 }
 
 async function setupAudioPipeline() {
-    // 24kHz player context matching Gemini Live native PCM output
+    // 24kHz player context for Gemini Live talkback
     playCtx = new AudioContext({ sampleRate: 24000 });
-    await playCtx.audioWorklet.addModule("/static/pcm-worklets.js");
+    if (playCtx.state === "suspended") await playCtx.resume();
+    await playCtx.audioWorklet.addModule("/static/pcm-worklets.js?v=5");
     playerNode = new AudioWorkletNode(playCtx, "pcm-player-processor");
     playerNode.connect(playCtx.destination);
 
-    // Mic capture with hardware AEC + noise suppression for trading-floor resilience
+    // Mic capture context with AEC + noise suppression
     micStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
     });
     recCtx = new AudioContext();
-    await recCtx.audioWorklet.addModule("/static/pcm-worklets.js");
+    if (recCtx.state === "suspended") await recCtx.resume();
+    await recCtx.audioWorklet.addModule("/static/pcm-worklets.js?v=5");
+
     const src = recCtx.createMediaStreamSource(micStream);
     const recNode = new AudioWorkletNode(recCtx, "pcm-recorder-processor");
-    recNode.port.onmessage = (e) => {
-        if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data);
-    };
+
+    // Keep recorder worklet running in Chromium via a muted destination sink
+    const silentGain = recCtx.createGain();
+    silentGain.gain.value = 0;
     src.connect(recNode);
+    recNode.connect(silentGain);
+    silentGain.connect(recCtx.destination);
+
+    let frameCounter = 0;
+    recNode.port.onmessage = (e) => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        if (++frameCounter % 5 === 0) {
+            const pcm = new Int16Array(e.data);
+            let sum = 0;
+            for (let i = 0; i < pcm.length; i += 8) sum += Math.abs(pcm[i]);
+            const avg = sum / (pcm.length / 8);
+            const bars = avg > 1500 ? "███" : avg > 400 ? "██░" : avg > 80 ? "█░░" : "░░░";
+            el("voice-status").textContent = `Listening ${bars}`;
+        }
+        ws.send(e.data);
+    };
 }
 
 function stopVoiceSession() {
@@ -162,7 +222,11 @@ function stopVoiceSession() {
     micStream?.getTracks().forEach((t) => t.stop());
     recCtx?.close();
     playCtx?.close();
-    ws?.close();
+    micStream = null;
+    recCtx = null;
+    playCtx = null;
+    playerNode = null;
+    if (ws && ws.readyState <= 1) ws.close();
     ws = null;
 }
 
@@ -206,19 +270,21 @@ function handleServerEvent(msg) {
         const cls = payload.status === "COMMITTED" ? "ok" : payload.status === "BLOCKED_BY_MODEL_ARMOR" ? "blocked" : "";
         el("gate-container").innerHTML = `<div class="card ${cls}"><strong>Draft ${payload.draft_id}: ${payload.status}</strong></div>`;
     } else if (type === "graph_delta") {
-        nodesDS.update(toVisNode(payload.node, true));
-        edgesDS.update(toVisEdge(payload.edge, null, true));
+        nodesDS?.update(toVisNode(payload.node, true));
+        edgesDS?.update(toVisEdge(payload.edge, true));
         network?.focus(payload.node.id, { scale: 1.05, animation: true });
         prependKafkaEvent(payload.event);
         appendLog("sys", `✅ Live Graph Write-Back: +${payload.node.label} (Kafka offset #${payload.event.offset})`);
     } else if (type === "graph_reset") {
         initGraph(payload);
+    } else if (type === "system_notice") {
+        appendLog("sys", `ℹ ${payload.message || payload.status}`);
     } else if (type === "error") {
         appendLog("sys", `❌ Error: ${payload.message}`);
     }
 }
 
-// Trading Floor Background Noise Simulator (for noisy barge-in validation)
+// Trading Floor Background Noise Simulator
 function toggleNoise() {
     if (noiseCtx) {
         noiseCtx.close();
@@ -280,6 +346,10 @@ el("btn-send").onclick = () => {
     el("txt-input").value = "";
 };
 
+el("txt-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") el("btn-send").click();
+});
+
 el("btn-reset").onclick = async () => {
     await fetch("/api/reset", { method: "POST" });
     appendLog("sys", "🔄 Ontology graph reset to initial seed state.");
@@ -299,10 +369,14 @@ el("btn-dlp-probe").onclick = async () => {
 
 // Initial boot
 (async function boot() {
-    const res = await fetch("/api/state");
-    const state = await res.json();
-    el("m-model").textContent = state.model;
-    el("m-armor").textContent = state.model_armor_enabled ? state.model_armor_template : "LOCAL";
-    initGraph(state.graph);
-    state.events.reverse().forEach(prependKafkaEvent);
+    try {
+        const res = await fetch("/api/state");
+        const state = await res.json();
+        el("m-model").textContent = state.model;
+        el("m-armor").textContent = state.model_armor_enabled ? state.model_armor_template : "LOCAL";
+        initGraph(state.graph);
+        (state.events || []).slice().reverse().forEach(prependKafkaEvent);
+    } catch (err) {
+        appendLog("sys", `❌ Failed to load initial state: ${err.message}`);
+    }
 })();
